@@ -7,7 +7,7 @@
 #include <pthread.h>
 
 #define PORT 8080
-#define BUFFER_SIZE 1024
+#define BUFFER_SIZE 2048
 
 int send_all(int fd, const void *buf, size_t len) {
   const char *ptr = (const char *)buf;

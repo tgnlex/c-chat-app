@@ -15,20 +15,28 @@
 #define MAX_CLIENTS 32
 #define BUFFER_SIZE 1024
 #define NAME_LEN 32
+#define ROOM_LEN 32
+#define DEFAULT_ROOM "#general"
 #define HISTORY_SIZE 10
 #define MAX_MSG_LEN (BUFFER_SIZE + NAME_LEN + 24)
 #define CLIENT_BUF_SIZE (MAX_MSG_LEN * 2)
 
 typedef struct {
   char username[NAME_LEN];
+  char room[ROOM_LEN];
   int registered; // 0 = waiting for initial username frame, 1 = active user
   char in_buf[CLIENT_BUF_SIZE];
   size_t in_len;
 } ClientState;
 
+typedef struct {
+  char room[ROOM_LEN];
+  char msg[MAX_MSG_LEN];
+} HistoryEntry;
+
 volatile sig_atomic_t keep_running = 1;
 
-char history[HISTORY_SIZE][MAX_MSG_LEN];
+HistoryEntry history[HISTORY_SIZE];
 int hist_count = 0;
 int hist_head = 0;
 
@@ -51,6 +59,10 @@ int send_all(int fd, const void *buf, size_t len) {
     ssize_t sent = send(fd, ptr + total, len - total, MSG_NOSIGNAL);
     if (sent < 0) {
       if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        usleep(1000);
+        continue;
+      }
       return -1;
     }
     if (sent == 0) return -1;
@@ -87,21 +99,25 @@ void get_timestamp(char *buf, size_t size) {
 }
 
 // Push a single line into the in-memory ring buffer only
-void push_history_buffer(const char *msg) {
-  strncpy(history[hist_head], msg, MAX_MSG_LEN - 1);
-  history[hist_head][MAX_MSG_LEN - 1] = '\0';
+void push_history_buffer(const char *room, const char *msg) {
+  strncpy(history[hist_head].room, room, ROOM_LEN - 1);
+  history[hist_head].room[ROOM_LEN - 1] = '\0';
+
+  strncpy(history[hist_head].msg, msg, MAX_MSG_LEN - 1);
+  history[hist_head].msg[MAX_MSG_LEN - 1] = '\0';
+
   hist_head = (hist_head + 1) % HISTORY_SIZE;
   if (hist_count < HISTORY_SIZE) {
     hist_count++;
   }
 }
 
-void add_history(const char *msg) {
-  push_history_buffer(msg);
+void add_history(const char *room, const char *msg) {
+  push_history_buffer(room, msg);
   // append to chat.log on disk
   FILE *log_file = fopen("chat.log", "a");
   if (log_file) {
-    fprintf(log_file, "%s", msg);
+    fprintf(log_file, "[%s] %s", room, msg);
     fclose(log_file);
   }
 }
@@ -109,35 +125,69 @@ void add_history(const char *msg) {
 // Optionally load the last HISTORY_SIZE lines from chat.log on startup
 void load_history(void) {
   FILE *log_file = fopen("chat.log", "r");
-  if (!log_file) {
-    // chat.log doesn't exist or was deleted; start cleanly with empty history.
-    return;
-  }
+  if (!log_file) return;
 
-  char line[MAX_MSG_LEN];
+  char line[MAX_MSG_LEN + ROOM_LEN + 8];
+  int loaded = 0;
+
   while (fgets(line, sizeof(line), log_file)) {
     if (line[0] == '\n' || line[0] == '\0') continue;
-    push_history_buffer(line);
+    
+    if (line[0] == '[') {
+      char *close_bracket = strchr(line, ']');
+      if (close_bracket && *(close_bracket + 1) == ' ') {
+        *close_bracket = '\0';
+        push_history_buffer(line + 1, close_bracket + 2);
+        loaded++;
+        continue;
+      }
+    }
+    push_history_buffer(DEFAULT_ROOM, line);
   }
 
   fclose(log_file);
-  if (hist_count > 0) {
+  if (loaded > 0) {
     printf("Loaded %d message(s) from chat.log.\n", hist_count);
   }
 }
 
-void send_history(int client_fd) {
-  if (hist_count == 0) return;
+//
+// THIS IS WHERE I LEFT OFF
+//
 
-  send_frame(client_fd, "*** Recent chat history ***\n");
+void send_history(int client_fd, const char *room) {
+  if (hist_count == 0) return;
+  int matches = 0;
   int start = (hist_head - hist_count + HISTORY_SIZE) % HISTORY_SIZE;
+
   for (int i = 0; i < hist_count; i++) {
     int idx = (start + i) % HISTORY_SIZE;
-    send_frame(client_fd, history[idx]);
+    if (strcasecmp(history[idx].room, room) == 0) matches++;
+  }
+  if (matches == 0) return;
+  
+  char hdr[128];
+  snprintf(hdr, sizeof(hdr), "*** Recent history for %s ***\n", room);
+  send_frame(client_fd, hdr);
+  
+  for (int i = 0; i < hist_count; i++) {
+    int idx = (start + i) % HISTORY_SIZE;
+    if (strcasecmp(history[idx].room, room) == 0) {
+      send_frame(client_fd, history[idx].msg);
+    }
   }
   send_frame(client_fd, "*** End of history ***\n");
 }
 
+// Broadcast to all registered clients in `room` (excluding sender_idx)
+void broadcast_room(struct pollfd *fds, ClientState *clients, int nfds, int sender_idx, const char *room, const char *msg) {
+  for (int j = 1; j < nfds; j++) {
+    if (j != sender_idx && clients[j].registered && strcasecmp(clients[j].room, room) == 0) {
+      send_frame(fds[j].fd, msg);
+    }
+  }
+}
+// Broadcast to every client regardless of room (used for server shutdown)
 void broadcast(struct pollfd *fds, ClientState *clients, int nfds, int sender_idx, const char *msg) {
   for (int j = 1; j < nfds; j++) {
     if (j != sender_idx && clients[j].registered) {
@@ -151,7 +201,7 @@ void remove_client(struct pollfd *fds, ClientState *clients, int *nfds, int idx)
     char notice[128];
     snprintf(notice, sizeof(notice), "*** %s has left the chat. ***\n", clients[idx].username);
     printf("%s", notice);
-    broadcast(fds, clients, *nfds, idx, notice);
+    broadcast_room(fds, clients, *nfds, idx, clients[idx].room, notice);
   }
 
   close(fds[idx].fd);
@@ -165,19 +215,99 @@ void handle_command(struct pollfd *fds, ClientState *clients, int nfds,int sende
 
   if (strcmp(cmd, "/list") == 0) {
     char reply[BUFFER_SIZE];
-    int active_count = 0;
+    int room_count = 0;
     for (int j = 1; j < nfds; j++) {
-      if (clients[j].registered) active_count++;
+      if (clients[j].registered && strcasecmp(clients[j].room, clients[sender_idx].room) == 0) {
+        room_count++;
+      } 
     }
     
-    int offset = snprintf(reply, sizeof(reply) - offset, "*** Online users (%d): ***\n", active_count);
+    int offset = snprintf(reply, sizeof(reply), "*** Users in %s (%d): ***\n", clients[sender_idx].room, room_count);
     int printed = 0;
     for (int j = 1; j < nfds; j++) {
-      if (!clients[j].registered) continue;
-      offset += snprintf(reply + offset, sizeof(reply) - offset, "%s%s", clients[j].username, (++printed < active_count) ? ", " : "");
+      if (!clients[j].registered || strcasecmp(clients[j].room, clients[sender_idx].room) != 0) continue;
+      offset += snprintf(reply + offset, sizeof(reply) - offset, "%s%s", clients[j].username, (++printed < room_count) ? ", " : "");
     }
     snprintf(reply + offset, sizeof(reply) - offset, " ***\n");
     send_frame(fds[sender_idx].fd, reply);
+  } else if (strcmp(cmd, "/rooms") == 0) {
+    char unique_rooms[MAX_CLIENTS][ROOM_LEN];
+    int room_counts[MAX_CLIENTS];
+    int num_rooms = 0;
+
+    for (int j = 1; j < nfds; j++) {
+      if (!clients[j].registered) continue;
+      int found = -1;
+      for (int r = 0; r < num_rooms; r++) {
+        if (strcasecmp(unique_rooms[r], clients[j].room) == 0) {
+          found = r;
+          break;
+        }
+      }
+      if (found == -1) {
+        strncpy(unique_rooms[num_rooms], clients[j].room, ROOM_LEN - 1);
+        unique_rooms[num_rooms][ROOM_LEN - 1] = '\0';
+        room_counts[num_rooms] = 1;
+        num_rooms++;
+      } else {
+        room_counts[found]++;
+      }
+    }
+
+    char reply[BUFFER_SIZE];
+    int offset = snprintf(reply, sizeof(reply), "*** Active rooms (%d): ", num_rooms);
+    for (int r = 0; r < num_rooms; r++) {
+      offset += snprintf(reply + offset, sizeof(reply) - offset, "%s (%d)%s", unique_rooms[r], room_counts[r], (r < num_rooms - 1) ? ", " : "");
+    }
+    snprintf(reply + offset, sizeof(reply) - offset, " ***\n");
+    send_frame(fds[sender_idx].fd, reply);
+  } else if (strcmp(cmd, "/join") == 0 || strncmp(cmd, "/join ", 6) == 0) {
+    const char *raw_room = (cmd[5] == ' ') ? cmd + 6 : "";
+    while (*raw_room == ' ') raw_room++;
+    
+    if (*raw_room == '\0') {
+      send_frame(fds[sender_idx].fd, "*** Usage: /join <#room> ***\n");
+      return;
+    }
+    char target_room[ROOM_LEN];
+    if (raw_room[0] == '#') {
+      snprintf(target_room, sizeof(target_room), "%s", raw_room);
+    } else {
+      snprintf(target_room, sizeof(target_room), "#%s", raw_room);
+    }
+
+    if (strlen(target_room) >= ROOM_LEN - 1) {
+      send_frame(fds[sender_idx].fd, "*** Error: Room name is too long. ***\n");
+    } else if (strchr(target_room, ' ') != NULL) {
+      send_frame(fds[sender_idx].fd, "*** Error: Room names cannot contain spaces. ***\n");
+    } else if (strcasecmp(clients[sender_idx].room, target_room) == 0) {
+      char err[128];
+      snprintf(err, sizeof(err), "*** You are already in %s ***\n", clients[sender_idx].room);
+      send_frame(fds[sender_idx].fd, err);
+    } else {
+      char old_room[ROOM_LEN];
+      strncpy(old_room, clients[sender_idx].room, ROOM_LEN - 1);
+      old_room[ROOM_LEN - 1] = '\0';
+
+      char leave_notice[128];
+      snprintf(leave_notice, sizeof(leave_notice), "*** %s left %s for %s ***\n", clients[sender_idx].username, old_room, target_room);
+      broadcast_room(fds, clients, nfds, sender_idx, old_room, leave_notice);
+      
+      strncpy(clients[sender_idx].room, target_room, ROOM_LEN - 1);
+      clients[sender_idx].room[ROOM_LEN - 1] = '\0';
+
+      char self_notice[128];
+      snprintf(self_notice, sizeof(self_notice), "*** Joined room %s ***\n", target_room);
+      send_frame(fds[sender_idx].fd, self_notice);
+
+      send_history(fds[sender_idx].fd, target_room);
+
+      char join_notice[128];
+      snprintf(join_notice, sizeof(join_notice), "*** %s joined %s ***\n", clients[sender_idx].username, target_room);
+      printf("%s", join_notice);
+      broadcast_room(fds, clients, nfds, sender_idx, target_room, join_notice);
+    }
+
   } else if (strncmp(cmd, "/msg ", 5) == 0) {
     char *target = cmd + 5;
     char *space = strchr(target, ' ');
@@ -239,10 +369,10 @@ void handle_command(struct pollfd *fds, ClientState *clients, int nfds,int sende
       char notice[128];
       snprintf(notice, sizeof(notice), "*** %s is now known as %s ***\n", old_name, clients[sender_idx].username);
       printf("%s", notice);
-      broadcast(fds, clients, nfds, 0, notice);
+      broadcast_room(fds, clients, nfds, sender_idx, clients[sender_idx].room, notice);
     }
   } else {
-    send_frame(fds[sender_idx].fd, "*** Unknown command. Available: /list, /msg <user> <text>, /nick <name> /quit ***\n");
+    send_frame(fds[sender_idx].fd, "*** Commands: /join <#room>, /rooms, /list, /msg <user> <text>, /nick <name> /quit ***\n");
   }
 }
 
@@ -267,14 +397,20 @@ int process_client_frame(struct pollfd *fds, ClientState *clients, int nfds, int
 
     strncpy(clients[idx].username, msg, NAME_LEN - 1);
     clients[idx].username[NAME_LEN - 1] = '\0';
+    strncpy(clients[idx].room, DEFAULT_ROOM, ROOM_LEN - 1);
+    clients[idx].room[ROOM_LEN - 1] = '\0';
     clients[idx].registered = 1;
+    
+    char welcome[128];
+    snprintf(welcome, sizeof(welcome), "*** Welcome %s! You are in %s ***\n", clients[idx].username, clients[idx].room);
+    send_frame(fds[idx].fd, welcome);
 
-    send_history(fds[idx].fd);
+    send_history(fds[idx].fd, clients[idx].room);
 
     char notice[128];
-    snprintf(notice, sizeof(notice), "*** %s joined the chat ***\n", clients[idx].username);   
+    snprintf(notice, sizeof(notice), "*** %s has joined %s ***\n", clients[idx].username, clients[idx].room);   
     printf("%s", notice);
-    broadcast(fds, clients, nfds, idx, notice);
+    broadcast_room(fds, clients, nfds, idx, clients[idx].room, notice);
     return 0;
   }
 
@@ -286,8 +422,8 @@ int process_client_frame(struct pollfd *fds, ClientState *clients, int nfds, int
 
     char formatted[MAX_MSG_LEN];
     snprintf(formatted, sizeof(formatted), "%s [%s]: %s", ts, clients[idx].username, msg);
-    add_history(formatted);
-    broadcast(fds, clients, nfds, idx, formatted);
+    add_history(clients[idx].room, formatted);
+    broadcast_room(fds, clients, nfds, idx, clients[idx].room, formatted);
   }
   return 0;
 }
@@ -335,6 +471,7 @@ int main() {
 
   struct pollfd fds[MAX_CLIENTS + 1];
   ClientState clients[MAX_CLIENTS + 1];
+  memset(clients, 0, sizeof(clients));
 
   fds[0].fd = server_fd;
   fds[0].events = POLLIN;
