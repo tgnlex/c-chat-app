@@ -21,7 +21,7 @@ void handle_sigint(int sig) {
   keep_running = 0;
 }
 
-
+// Loop until all `len` bytes are written or an error occurs
 int send_all(int fd, const void *buf, size_t len) {
   const char *ptr = (const char *)buf;
   size_t total = 0;
@@ -32,7 +32,7 @@ int send_all(int fd, const void *buf, size_t len) {
   }
   return 0;
 }
-
+// Loop until all `len` bytes are read, returning <= 0 on disconnect/error
 ssize_t recv_all(int fd, void *buf, size_t len) {
   char *ptr = (char *)buf;
   size_t total = 0;
@@ -43,14 +43,14 @@ ssize_t recv_all(int fd, void *buf, size_t len) {
   }
   return (ssize_t)total;
 }
-
+// Send a [4-byte length][payload] frame
 int send_frame(int fd, const char *msg) {
   uint32_t len = (uint32_t)strlen(msg);
   uint32_t net_len = htonl(len);
   if (send_all(fd, &net_len, sizeof(net_len)) < 0) return -1;
   return send_all(fd, msg, len);
 }
-
+// Receive a [4-byte length][payload] frame into `buf`
 ssize_t recv_frame(int fd, char *buf, size_t max_len) {
   uint32_t net_len;
   ssize_t hdr = recv_all(fd, &net_len, sizeof(net_len));
