@@ -7,13 +7,14 @@
 #include <poll.h>
 #include <signal.h>
 #include <errno.h>
+#include <time.h>
 
 #define PORT 8080
 #define MAX_CLIENTS 32
 #define BUFFER_SIZE 1024
 #define NAME_LEN 32
 #define HISTORY_SIZE 10
-#define MAX_MSG_LEN (BUFFER_SIZE + NAME_LEN + 8)
+#define MAX_MSG_LEN (BUFFER_SIZE + NAME_LEN + 24)
 
 volatile sig_atomic_t keep_running = 1;
 
@@ -79,6 +80,15 @@ int is_username_taken(char usernames[][NAME_LEN], int nfds, const char *name) {
   return 0;
 }
 
+void get_timestamp(char *buf, size_t size) {
+  time_t now = time(NULL);
+  struct tm *tm_info = localtime(&now);
+  if (tm_info) {
+    strftime(buf, size, "[%H:%M:%S]", tm_info);
+  } else {
+    snprintf(buf, size, "[00:00:00]");
+  }
+}
 
 void add_history(const char *msg) {
   strncpy(history[hist_head], msg, MAX_MSG_LEN - 1);
@@ -152,12 +162,15 @@ void handle_command(struct pollfd *fds, char usernames[][NAME_LEN], int nfds,int
       snprintf(err, sizeof(err), "*** User '%s' not found ***\n", target);
       send_frame(fds[sender_idx].fd, err);
     } else {
+      char ts[16];
+      get_timestamp(ts, sizeof(ts));
+
       char pm[BUFFER_SIZE];
-      snprintf(pm, sizeof(pm), "[PM from %s]: %s\n", usernames[sender_idx], text);
+      snprintf(pm, sizeof(pm), "%s [PM from %s]: %s\n", ts, usernames[sender_idx], text);
       send_frame(fds[target_idx].fd, pm);
       
       char confirm[BUFFER_SIZE];
-      snprintf(confirm, sizeof(confirm), "[PM to %s]: %s\n", target, text);
+      snprintf(confirm, sizeof(confirm), "%s [PM to %s]: %s\n", ts, usernames[target_idx], text);
       send_frame(fds[sender_idx].fd, confirm);
     }
   } else if (strncmp(cmd, "/nick ", 6) == 0 || strcmp(cmd, "/nick") == 0) { 
@@ -314,8 +327,10 @@ int main() {
           if (buffer[0] == '/') {
             handle_command(fds, usernames, nfds, i, buffer);
           } else {
+            char ts[16];
+            get_timestamp(ts, sizeof(ts));
             char formatted[MAX_MSG_LEN];
-            snprintf(formatted, sizeof(formatted), "[%s]: %s", usernames[i], buffer);
+            snprintf(formatted, sizeof(formatted), "%s [%s]: %s", ts, usernames[i], buffer);
             add_history(formatted);
             broadcast(fds, nfds, i, formatted);
           }
