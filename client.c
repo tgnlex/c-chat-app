@@ -50,6 +50,7 @@ ssize_t recv_frame(int fd, char *buf, size_t max_len) {
   if (body <= 0) return body;
 
   buf[len] = '\0';
+  return (ssize_t)len;
 }
 
 // 1. Background thread: ONLY receives messages from the server
