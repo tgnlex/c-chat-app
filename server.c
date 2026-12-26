@@ -90,18 +90,43 @@ void get_timestamp(char *buf, size_t size) {
   }
 }
 
-void add_history(const char *msg) {
+// Push a single line into the in-memory ring buffer only
+void push_history_buffer(const char *msg) {
   strncpy(history[hist_head], msg, MAX_MSG_LEN - 1);
   history[hist_head][MAX_MSG_LEN - 1] = '\0';
   hist_head = (hist_head + 1) % HISTORY_SIZE;
   if (hist_count < HISTORY_SIZE) {
-    hist_count ++;
+    hist_count++;
   }
+}
+
+void add_history(const char *msg) {
+  push_history_buffer(msg);
   // append to chat.log on disk
   FILE *log_file = fopen("chat.log", "a");
   if (log_file) {
     fprintf(log_file, "%s", msg);
     fclose(log_file);
+  }
+}
+
+// Optionally load the last HISTORY_SIZE lines from chat.log on startup
+void load_history(void) {
+  FILE *log_file = fopen("chat.log", "r");
+  if (!log_file) {
+    // chat.log doesn't exist or was deleted; start cleanly with empty history.
+    return;
+  }
+
+  char line[MAX_MSG_LEN];
+  while (fgets(line, sizeof(line), log_file)) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    push_history_buffer(line);
+  }
+
+  fclose(log_file);
+  if (hist_count > 0) {
+    printf("Loaded %d message(s) from chat.log.\n", hist_count);
   }
 }
 
@@ -250,7 +275,8 @@ int main() {
   fds[0].fd = server_fd;
   fds[0].events = POLLIN;
   int nfds = 1;
-
+  
+  load_history();
   printf("Chat server listening on port %d...\n", PORT);
   
   while (keep_running) {
