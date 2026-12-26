@@ -1,0 +1,274 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <signal.h>
+#include <errno.h>
+
+#define PORT 8080
+#define MAX_CLIENTS 32
+#define BUFFER_SIZE 1024
+#define NAME_LEN 32
+
+volatile sig_atomic_t keep_running = 1;
+
+
+void handle_sigint(int sig) {
+  (void)sig;
+  keep_running = 0;
+}
+
+
+int send_all(int fd, const void *buf, size_t len) {
+  const char *ptr = (const char *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t sent = send(fd, ptr + total, len - total, MSG_NOSIGNAL);
+    if (sent <= 0) return -1;
+    total += sent;
+  }
+  return 0;
+}
+
+ssize_t recv_all(int fd, void *buf, size_t len) {
+  char *ptr = (char *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t bytes = recv(fd, ptr + total, len - total, 0);
+    if (bytes <= 0) return bytes;
+    total += bytes;
+  }
+  return (ssize_t)total;
+}
+
+int send_frame(int fd, const char *msg) {
+  uint32_t len = (uint32_t)strlen(msg);
+  uint32_t net_len = htonl(len);
+  if (send_all(fd, &net_len, sizeof(net_len)) < 0) return -1;
+  return send_all(fd, msg, len);
+}
+ssize_t recv_frame(int fd, const char *buf, size_t max_len) {
+  uint32_t net_len;
+  ssize_t hdr = recv_all(fd, &net_len, sizeof(net_len));
+  if (hdr <= 0) return hdr;
+
+  uint32_t len = ntohl(net_len);
+  if (len >= max_len) return -1;
+  ssize_t body = recv_all(fd, buf, len);
+  if (body <= 0) return body;
+
+  buf[len] = '\0';
+  return (ssize_t)len;
+}
+
+int is_username_taken(char usernames[][NAME_LEN], int nfds, const char *name) {
+  for (int j = 1; j < nfds; j++) {
+    if (strcasecmp(usernames[j], name) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void broadcast(struct pollfd *fds, int nfds, int sender_idx, const char *msg) {
+  size_t len = strlen(msg);
+  for (int j = 1; j < nfds; j++) {
+    if (j != sender_idx) {
+      send(fds[j].fd, msg, len, MSG_NOSIGNAL);
+    }
+  }
+}
+void handle_command(struct pollfd *fds, char usernames[][NAME_LEN], int nfds,int sender_idx, char *cmd) {
+  cmd[strcspn(cmd, "\r\n")] = '\0';
+
+  if (strcmp(cmd, "/list") == 0) {
+    char reply[BUFFER_SIZE];
+    int offset = snprintf(reply, sizeof(reply), "*** Online users (%d):", nfds - 1);
+
+    for (int j = 1; j < nfds; j++) {
+      offset += snprintf(reply + offset, sizeof(reply) - offset, "%s%s", usernames[j], (j < nfds - 1) ? ", " : "");
+    }
+    snprintf(reply + offset, sizeof(reply) - offset, " ***\n");
+    send(fds[sender_idx].fd, reply, strlen(reply), MSG_NOSIGNAL);
+  } else if (strncmp(cmd, "/msg ", 5) == 0) {
+    char *target = cmd + 5;
+    char *space = strchr(target, ' ');
+
+    if (!space || *(space + 1) == '\0') { 
+      const char *usage = "*** Usage: /msg <username> <message> ***\n";
+      send(fds[sender_idx].fd, usage, strlen(usage), MSG_NOSIGNAL);
+      return;
+    }
+    *space = '\0';
+    char *text = space + 1;
+
+    int target_idx = -1;
+
+    for (int j = 1; j < nfds; j++) {
+      if (strcmp(usernames[j], target) == 0) {
+        target_idx = j;
+        break;
+      }
+    }
+    if (target_idx == -1) {
+      char err[128];
+      snprintf(err, sizeof(err), "*** User '%s' not found ***\n", target);
+      send(fds[sender_idx].fd, err, strlen(err), MSG_NOSIGNAL);
+    } else {
+      char pm[BUFFER_SIZE];
+      snprintf(pm, sizeof(pm), "[PM from %s]: %s\n", usernames[sender_idx], text);
+      send(fds[target_idx].fd, pm, strlen(pm), MSG_NOSIGNAL);
+
+      char confirm[BUFFER_SIZE];
+      snprintf(confirm, sizeof(confirm), "[PM to %s]: %s\n", target, text);
+      send(fds[sender_idx].fd, confirm, strlen(confirm), MSG_NOSIGNAL);
+    }
+  } else {
+    const char *unknown = "*** Unknown command. Available: /list, /msg <user> <text>, /quit ***\n";
+    send(fds[sender_idx].fd, unknown, strlen(unknown), MSG_NOSIGNAL);
+  }
+}
+
+int main() {
+  int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (server_fd < 0) {
+    perror("socket");
+    exit(EXIT_FAILURE);
+  }
+
+  int opt = 1;
+  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_port = htons(PORT);
+
+  if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    perror("bind failed");
+    close(server_fd);
+    exit(EXIT_FAILURE);
+  }
+
+  if (listen(server_fd, 10) < 0)  {
+    perror("listen");
+    close(server_fd);
+    exit(EXIT_FAILURE);
+  }
+
+  struct pollfd fds[MAX_CLIENTS + 1];
+  char usernames[MAX_CLIENTS + 1][NAME_LEN];
+  fds[0].fd = server_fd;
+  fds[0].events = POLLIN;
+  int nfds = 1;
+
+  printf("Chat server listening on port %d...\n", PORT);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handle_sigint;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  if (sigaction(SIGINT, &sa, NULL) < 0) {
+    perror("sigaction");
+    close(server_fd);
+    exit(EXIT_FAILURE);
+  }
+  while (1) {
+    int ready = poll(fds, nfds, -1);
+    if (ready < 0) {
+      if (errno == EINTR) break;
+      perror("poll");
+      break;
+    }
+    // Check for new incoming messages;
+    if (fds[0].revents & POLLIN) {
+      int client_fd = accept(server_fd, NULL, NULL);
+      if (client_fd >= 0) {
+        if (nfds <= MAX_CLIENTS) {
+          char name[NAME_LEN];
+          int idx = 0;
+          char c;
+          while (idx < NAME_LEN - 1 && recv(client_fd, &c, 1, 0) > 0) {
+            if (c == '\n') break;
+            name[idx++] = c;
+          }
+          name[idx] = '\0';
+          name[strcspn(name, "\r\n")] = '\0';
+          if (idx == 0) {
+            close(client_fd);
+          } else if (strchr(name, ' ') != NULL) {
+            const char *err = "*** Error: Username cannot contain spaces. ***\n";
+            send(client_fd, err, strlen(err), MSG_NOSIGNAL);
+            close(client_fd);
+          } else if (is_username_taken(usernames, nfds, name)) {
+            const char *err = "*** Error: Username is already taken. ***\n";
+            send(client_fd, err, strlen(err), MSG_NOSIGNAL);
+            close(client_fd);
+          } else {
+            fds[nfds].fd = client_fd;
+            fds[nfds].events = POLLIN;
+            strncpy(usernames[nfds], name, NAME_LEN - 1);
+            usernames[nfds][NAME_LEN - 1] = '\0';
+
+            char notice[128];
+            snprintf(notice, sizeof(notice), "*** %s joined the chat ***\n", usernames[nfds]);
+            printf("%s", notice);
+            broadcast(fds, nfds + 1, nfds, notice);
+
+            nfds++;
+          }
+        } else {
+        printf("Server full, rejecting client.\n");
+        close(client_fd);
+      }
+    }
+  }
+  // Check all connected clients for incoming messages
+  for (int i = 1; i < nfds; i++) {
+    if (fds[i].revents & POLLIN) {
+      char buffer[BUFFER_SIZE];
+      ssize_t bytes = recv(fds[i].fd, buffer, sizeof(buffer) - 1, 0);
+
+      if (bytes <= 0) {
+        char notice[128];
+        snprintf(notice, sizeof(notice), "*** %s left the chat ***\n", usernames[i]);
+        printf("%s", notice); 
+        broadcast(fds, nfds, i, notice);
+
+        close(fds[i].fd);
+        // keep fds and usernames aligned when removing client i
+        fds[i] = fds[nfds - 1];
+        strcpy(usernames[i], usernames[nfds - 1]);
+        nfds--;
+        i--;
+        } else {
+          buffer[bytes] = '\0';
+          if (buffer[0] == '/') {
+            handle_command(fds, usernames, nfds, i, buffer);
+          } else {
+            char formatted[BUFFER_SIZE + NAME_LEN + 8];
+            snprintf(formatted, sizeof(formatted), "[%s]: %s", usernames[i], buffer);
+            broadcast(fds, nfds, i, formatted);
+          }
+        }
+      }
+    }
+  }
+
+  const char *shutdown_msg = "*** Server is shutting down... ****\n";
+  printf("\n%s", shutdown_msg);
+  broadcast(fds, nfds, 0, shutdown_msg);
+
+  for (int i = 1; i < nfds; i++) {
+    close(fds[i].fd);
+  }
+
+  close(server_fd);
+  printf("All sockets are closed Goodbye!\n");
+  return 0;
+}
+
