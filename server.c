@@ -50,7 +50,8 @@ int send_frame(int fd, const char *msg) {
   if (send_all(fd, &net_len, sizeof(net_len)) < 0) return -1;
   return send_all(fd, msg, len);
 }
-ssize_t recv_frame(int fd, const char *buf, size_t max_len) {
+
+ssize_t recv_frame(int fd, char *buf, size_t max_len) {
   uint32_t net_len;
   ssize_t hdr = recv_all(fd, &net_len, sizeof(net_len));
   if (hdr <= 0) return hdr;
@@ -92,14 +93,13 @@ void handle_command(struct pollfd *fds, char usernames[][NAME_LEN], int nfds,int
       offset += snprintf(reply + offset, sizeof(reply) - offset, "%s%s", usernames[j], (j < nfds - 1) ? ", " : "");
     }
     snprintf(reply + offset, sizeof(reply) - offset, " ***\n");
-    send(fds[sender_idx].fd, reply, strlen(reply), MSG_NOSIGNAL);
+    send_frame(fds[sender_idx].fd, reply);
   } else if (strncmp(cmd, "/msg ", 5) == 0) {
     char *target = cmd + 5;
     char *space = strchr(target, ' ');
 
     if (!space || *(space + 1) == '\0') { 
-      const char *usage = "*** Usage: /msg <username> <message> ***\n";
-      send(fds[sender_idx].fd, usage, strlen(usage), MSG_NOSIGNAL);
+      send_frame(fds[sender_idx].fd, "*** Usage: /msg <username> <message> ***\n");
       return;
     }
     *space = '\0';
@@ -116,19 +116,17 @@ void handle_command(struct pollfd *fds, char usernames[][NAME_LEN], int nfds,int
     if (target_idx == -1) {
       char err[128];
       snprintf(err, sizeof(err), "*** User '%s' not found ***\n", target);
-      send(fds[sender_idx].fd, err, strlen(err), MSG_NOSIGNAL);
+      send_frame(fds[sender_idx].fd, err);
     } else {
       char pm[BUFFER_SIZE];
       snprintf(pm, sizeof(pm), "[PM from %s]: %s\n", usernames[sender_idx], text);
-      send(fds[target_idx].fd, pm, strlen(pm), MSG_NOSIGNAL);
-
+      send_frame(fds[target_idx].fd, pm);
       char confirm[BUFFER_SIZE];
       snprintf(confirm, sizeof(confirm), "[PM to %s]: %s\n", target, text);
-      send(fds[sender_idx].fd, confirm, strlen(confirm), MSG_NOSIGNAL);
+      send_frame(fds[sender_idx].fd, confirm);
     }
   } else {
-    const char *unknown = "*** Unknown command. Available: /list, /msg <user> <text>, /quit ***\n";
-    send(fds[sender_idx].fd, unknown, strlen(unknown), MSG_NOSIGNAL);
+      send_frame(fds[sender_idx].fd, "*** Unknown command. Available: /list, /msg <user> <text>, /quit ***\n");
   }
 }
 
@@ -159,14 +157,6 @@ int main() {
     close(server_fd);
     exit(EXIT_FAILURE);
   }
-
-  struct pollfd fds[MAX_CLIENTS + 1];
-  char usernames[MAX_CLIENTS + 1][NAME_LEN];
-  fds[0].fd = server_fd;
-  fds[0].events = POLLIN;
-  int nfds = 1;
-
-  printf("Chat server listening on port %d...\n", PORT);
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = handle_sigint;
@@ -177,49 +167,57 @@ int main() {
     close(server_fd);
     exit(EXIT_FAILURE);
   }
-  while (1) {
+
+  struct pollfd fds[MAX_CLIENTS + 1];
+  char usernames[MAX_CLIENTS + 1][NAME_LEN];
+  fds[0].fd = server_fd;
+  fds[0].events = POLLIN;
+  int nfds = 1;
+
+  printf("Chat server listening on port %d...\n", PORT);
+  
+  while (keep_running) {
     int ready = poll(fds, nfds, -1);
     if (ready < 0) {
       if (errno == EINTR) break;
       perror("poll");
       break;
     }
+
     // Check for new incoming messages;
     if (fds[0].revents & POLLIN) {
       int client_fd = accept(server_fd, NULL, NULL);
       if (client_fd >= 0) {
         if (nfds <= MAX_CLIENTS) {
           char name[NAME_LEN];
-          int idx = 0;
-          char c;
-          while (idx < NAME_LEN - 1 && recv(client_fd, &c, 1, 0) > 0) {
-            if (c == '\n') break;
-            name[idx++] = c;
-          }
-          name[idx] = '\0';
-          name[strcspn(name, "\r\n")] = '\0';
-          if (idx == 0) {
-            close(client_fd);
-          } else if (strchr(name, ' ') != NULL) {
-            const char *err = "*** Error: Username cannot contain spaces. ***\n";
-            send(client_fd, err, strlen(err), MSG_NOSIGNAL);
-            close(client_fd);
-          } else if (is_username_taken(usernames, nfds, name)) {
-            const char *err = "*** Error: Username is already taken. ***\n";
-            send(client_fd, err, strlen(err), MSG_NOSIGNAL);
+          ssize_t len = recv_frame(client_fd, name, sizeof(name));
+
+          if (len <= 0) {
             close(client_fd);
           } else {
-            fds[nfds].fd = client_fd;
-            fds[nfds].events = POLLIN;
-            strncpy(usernames[nfds], name, NAME_LEN - 1);
-            usernames[nfds][NAME_LEN - 1] = '\0';
+            name[strcspn(name, "\r\n")] = '\0';
 
-            char notice[128];
-            snprintf(notice, sizeof(notice), "*** %s joined the chat ***\n", usernames[nfds]);
-            printf("%s", notice);
-            broadcast(fds, nfds + 1, nfds, notice);
+            if (strlen(name) == 0) {
+              close(client_fd);
+            } else if (strchr(name, ' ') != NULL) {
+              send_frame(client_fd, "*** Error: Username cannot contain spaces. ***\n");
+              close(client_fd);
+            } else if (is_username_taken(usernames, nfds, name)) {
+              send_frame(client_fd, "*** Error: Username is already taken. ***\n");
+              close(client_fd); 
+            } else {
+              fds[nfds].fd = client_fd;
+              fds[nfds].events = POLLIN;
+              strncpy(usernames[nfds], name, NAME_LEN - 1);
+              usernames[nfds][NAME_LEN - 1] = '\0';
 
-            nfds++;
+              char notice[128];
+              snprintf(notice, sizeof(notice), "*** %s joined the chat ***\n", usernames[nfds]);
+              printf("%s", notice);
+              broadcast(fds, nfds + 1, nfds, notice);
+
+              nfds++;
+            }
           }
         } else {
         printf("Server full, rejecting client.\n");
@@ -231,7 +229,7 @@ int main() {
   for (int i = 1; i < nfds; i++) {
     if (fds[i].revents & POLLIN) {
       char buffer[BUFFER_SIZE];
-      ssize_t bytes = recv(fds[i].fd, buffer, sizeof(buffer) - 1, 0);
+      ssize_t bytes = recv_frame(fds[i].fd, buffer, sizeof(buffer));
 
       if (bytes <= 0) {
         char notice[128];
