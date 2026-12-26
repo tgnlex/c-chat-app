@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -8,18 +9,60 @@
 #define PORT 8080
 #define BUFFER_SIZE 1024
 
+int send_all(int fd, const void *buf, size_t len) {
+  const char *ptr = (const char *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t sent = send(fd, ptr + total, len - total, 0);
+    if (sent <= 0) return -1;
+    total += sent;
+  }
+  return 0;
+}
+
+ssize_t recv_all(int fd, void *buf, size_t len) {
+  char *ptr = (char *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t bytes = recv(fd, ptr + total, len - total, 0);
+    if (bytes <= 0) return bytes;
+    total += bytes;
+  }
+  return (ssize_t)total;
+}
+
+int send_frame(int fd, const char *msg) {
+  uint32_t len = (uint32_t)strlen(msg);
+  uint32_t net_len = htonl(len);
+  if (send_all(fd, &net_len, sizeof(net_len)) < 0) return -1;
+  return send_all(fd, msg, len);
+}
+
+ssize_t recv_frame(int fd, char *buf, size_t max_len) {
+  uint32_t net_len;
+  ssize_t hdr = recv_all(fd, &net_len, sizeof(net_len));
+  if (hdr <= 0) return hdr;
+
+  uint32_t len = ntohl(net_len);
+  if (len >= max_len) return -1;
+  
+  ssize_t body = recv_all(fd, buf, len);
+  if (body <= 0) return body;
+
+  buf[len] = '\0';
+}
+
 // 1. Background thread: ONLY receives messages from the server
 void *receive_handler(void *arg) {
   int sock = *(int *)arg;
   char buffer[BUFFER_SIZE];
 
   while (1) {
-    ssize_t bytes = recv(sock, buffer, sizeof(buffer) - 1, 0);
+    ssize_t bytes = recv_frame(sock, buffer, sizeof(buffer));
     if (bytes <= 0) {
       printf("\nDisconnected from server.\n");
       exit(0);
     }
-    buffer[bytes] = '\0';
     printf("\r\033[K%s> ", buffer);
     fflush(stdout);
   }
@@ -49,15 +92,14 @@ int main() {
     close(sock);
     exit(EXIT_FAILURE);
   }
-
-  // Send username with newline delimiter for the server handshake
-  char handshake[64];
-  snprintf(handshake, sizeof(handshake), "%s\n", username);
-  if (send(sock, handshake, strlen(handshake), 0) < 0) {
+  
+  // Send a username as a length-prefixed frame
+  if (send_frame(sock, username) < 0) {
     perror("send username");
     close(sock);
     exit(EXIT_FAILURE);
   }
+  // Send username with newline delimiter for the server handshake
 
   printf("Connected to chat! Type messages, /list, /msg <user> <text>, or /quit.\n");
 
@@ -79,7 +121,7 @@ int main() {
 
     if (strcmp(input, "/quit\n") == 0) break;
 
-    if (send(sock, input, strlen(input), 0) < 0) {
+    if (send_frame(sock, input) < 0) {
       perror("send");
       break;
     }
