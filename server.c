@@ -12,9 +12,14 @@
 #define MAX_CLIENTS 32
 #define BUFFER_SIZE 1024
 #define NAME_LEN 32
+#define HISTORY_SIZE 10
+#define MAX_MSG_LEN (BUFFER_SIZE + NAME_LEN + 8)
 
 volatile sig_atomic_t keep_running = 1;
 
+char history[HISTORY_SIZE][MAX_MSG_LEN];
+int hist_count = 0;
+int hist_head = 0;
 
 void handle_sigint(int sig) {
   (void)sig;
@@ -72,6 +77,34 @@ int is_username_taken(char usernames[][NAME_LEN], int nfds, const char *name) {
     }
   }
   return 0;
+}
+
+
+void add_history(const char *msg) {
+  strncpy(history[hist_head], msg, MAX_MSG_LEN - 1);
+  history[hist_head][MAX_MSG_LEN - 1] = '\0';
+  hist_head = (hist_head + 1) % HISTORY_SIZE;
+  if (hist_count < HISTORY_SIZE) {
+    hist_count ++;
+  }
+  // append to chat.log on disk
+  FILE *log_file = fopen("chat.log", "a");
+  if (log_file) {
+    fprintf(log_file, "%s", msg);
+    fclose(log_file);
+  }
+}
+
+void send_history(int client_fd) {
+  if (hist_count == 0) return;
+
+  send_frame(client_fd, "*** Recent chat history ***\n");
+  int start = (hist_head - hist_count + HISTORY_SIZE) % HISTORY_SIZE;
+  for (int i = 0; i < hist_count; i++) {
+    int idx = (start + i) % HISTORY_SIZE;
+    send_frame(client_fd, history[idx]);
+  }
+  send_frame(client_fd, "*** End of history ***\n");
 }
 
 void broadcast(struct pollfd *fds, int nfds, int sender_idx, const char *msg) {
@@ -187,6 +220,7 @@ int main() {
     close(server_fd);
     exit(EXIT_FAILURE);
   }
+
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = handle_sigint;
@@ -240,6 +274,8 @@ int main() {
               fds[nfds].events = POLLIN;
               strncpy(usernames[nfds], name, NAME_LEN - 1);
               usernames[nfds][NAME_LEN - 1] = '\0';
+              
+              send_history(client_fd);
 
               char notice[128];
               snprintf(notice, sizeof(notice), "*** %s joined the chat ***\n", usernames[nfds]);
@@ -278,8 +314,9 @@ int main() {
           if (buffer[0] == '/') {
             handle_command(fds, usernames, nfds, i, buffer);
           } else {
-            char formatted[BUFFER_SIZE + NAME_LEN + 8];
+            char formatted[MAX_MSG_LEN];
             snprintf(formatted, sizeof(formatted), "[%s]: %s", usernames[i], buffer);
+            add_history(formatted);
             broadcast(fds, nfds, i, formatted);
           }
         }
