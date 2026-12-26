@@ -78,10 +78,11 @@ void broadcast(struct pollfd *fds, int nfds, int sender_idx, const char *msg) {
   size_t len = strlen(msg);
   for (int j = 1; j < nfds; j++) {
     if (j != sender_idx) {
-      send(fds[j].fd, msg, len, MSG_NOSIGNAL);
+      send_frame(fds[j].fd, msg);
     }
   }
 }
+
 void handle_command(struct pollfd *fds, char usernames[][NAME_LEN], int nfds,int sender_idx, char *cmd) {
   cmd[strcspn(cmd, "\r\n")] = '\0';
 
@@ -121,12 +122,41 @@ void handle_command(struct pollfd *fds, char usernames[][NAME_LEN], int nfds,int
       char pm[BUFFER_SIZE];
       snprintf(pm, sizeof(pm), "[PM from %s]: %s\n", usernames[sender_idx], text);
       send_frame(fds[target_idx].fd, pm);
+      
       char confirm[BUFFER_SIZE];
       snprintf(confirm, sizeof(confirm), "[PM to %s]: %s\n", target, text);
       send_frame(fds[sender_idx].fd, confirm);
     }
+  } else if (strncmp(cmd, "/nick ", 6) == 0 || strcmp(cmd, "/nick") == 0) { 
+    char *new_name = (strlen(cmd) > 6) ? cmd + 6 : "";
+    while (*new_name ==  ' ') new_name++;
+
+    if (*new_name == '\0') {
+      send_frame(fds[sender_idx].fd, "*** Usage: /nick <newname> ***\n");
+    } else if (strlen(new_name) >= NAME_LEN) {
+      char err[128];
+      snprintf(err, sizeof(err), "*** Error: Username must be under %d characters. ***\n", NAME_LEN);
+      send_frame(fds[sender_idx].fd, err);
+    } else if (strchr(new_name, ' ') != NULL) {
+      send_frame(fds[sender_idx].fd, "*** Error: Usernames cannot contain spaces ***\n");
+    } else if (strcmp(usernames[sender_idx], new_name) == 0) {
+      send_frame(fds[sender_idx].fd, "*** Error: You are already using that username ***\n");
+    } else if (strcasecmp(usernames[sender_idx], new_name) != 0 && is_username_taken(usernames, nfds, new_name)) {
+      send_frame(fds[sender_idx].fd, "*** Error: Username is already taken. ***\n");
+    } else {
+      char old_name[NAME_LEN];
+      strcpy(old_name, usernames[sender_idx]);
+
+      strncpy(usernames[sender_idx], new_name, NAME_LEN - 1);
+      usernames[sender_idx][NAME_LEN - 1] = '\0';
+
+      char notice[128];
+      snprintf(notice, sizeof(notice), "*** %s is now known as %s ***\n", old_name, usernames[sender_idx]);
+      printf("%s", notice);
+      broadcast(fds, nfds, 0, notice);
+    }
   } else {
-      send_frame(fds[sender_idx].fd, "*** Unknown command. Available: /list, /msg <user> <text>, /quit ***\n");
+    send_frame(fds[sender_idx].fd, "*** Unknown command. Available: /list, /msg <user> <text>, /nick <name> /quit ***\n");
   }
 }
 
