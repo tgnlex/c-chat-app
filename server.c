@@ -20,11 +20,13 @@
 #define HISTORY_SIZE 10
 #define MAX_MSG_LEN (BUFFER_SIZE + NAME_LEN + 24)
 #define CLIENT_BUF_SIZE (MAX_MSG_LEN * 2)
+#define HANDSHAKE_TIMEOUT 10
 
 typedef struct {
   char username[NAME_LEN];
   char room[ROOM_LEN];
   int registered; // 0 = waiting for initial username frame, 1 = active user
+  time_t connected_at;
   char in_buf[CLIENT_BUF_SIZE];
   size_t in_len;
 } ClientState;
@@ -481,7 +483,7 @@ int main() {
   printf("Chat server listening on port %d...\n", PORT);
   
   while (keep_running) {
-    int ready = poll(fds, nfds, -1);
+    int ready = poll(fds, nfds, 1000);
     if (ready < 0) {
       if (errno == EINTR) break;
       perror("poll");
@@ -502,6 +504,7 @@ int main() {
           fds[nfds].fd = client_fd;
           fds[nfds].events = POLLIN;
           memset(&clients[nfds], 0, sizeof(ClientState));
+          clients[nfds].connected_at = time(NULL);
           nfds++;
         } else {
           printf("Server full, rejecting client.\n");
@@ -565,6 +568,15 @@ int main() {
           remove_client(fds, clients, &nfds, i);
           i--;
         }
+      }
+    }
+    time_t now = time(NULL);
+    for (int i = 1; i < nfds; i++) {
+      if (!clients[i].registered && difftime(now, clients[i].connected_at) >= HANDSHAKE_TIMEOUT) {
+        printf("Disconnecting idle unauthenticated client (fd: %d)\n", fds[i].fd);
+        send_frame(fds[i].fd, "*** Error: Handshake timed out. ***\n");
+        remove_client(fds, clients, &nfds, 1);
+        i--;
       }
     }
   }
