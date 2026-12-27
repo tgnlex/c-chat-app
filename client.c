@@ -7,24 +7,40 @@
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
+#include <readline/readline.h>
+#include <readline/history.h>
 
 #define PORT 8080
 #define BUFFER_SIZE 2048
 
 // ANSI escape codes for terminal colors
+#define RL_GREEN "\001\033[1;32m\002"
+#define RL_CYAN "\001\033[1;36m\002"
+#define RL_RESET "\001\033[0m\002"
+
 #define CLR_RESET "\033[0m"
 #define CLR_BOLD "\033[1m"
-#define CLR_CYAN "\033[36m"
-#define CLR_GREEN "\033[32m"
-#define CLR_YELLOW "\033[33m"
-#define CLR_MAGENTA "\033[35m"
+
+#define CLR_RED "\033[1;31m"
+#define CLR_GREEN "\033[1;32m"
+#define CLR_YELLOW "\033[1;33m"
+#define CLR_MAGENTA "\033[1;35m"
+#define CLR_CYAN "\033[1;36m"
 #define CLR_DIM "\033[2m"
 
+
 volatile sig_atomic_t keep_running = 1;
+pthread_mutex_t ui_mutex = PTHREAD_MUTEX_INITIALIZER;
+int in_readline = 0;
+int global_sock = -1;
 
 void handle_sigint(int sig) {
   (void)sig;
   keep_running = 0;
+
+  if (global_sock >= 0) {
+    shutdown(global_sock, SHUT_RDWR);
+  }
 }
 
 int send_all(int fd, const void *buf, size_t len) {
@@ -72,6 +88,7 @@ ssize_t recv_frame(int fd, char *buf, size_t max_len) {
 }
 
 void print_help(void) {
+  pthread_mutex_lock(&ui_mutex);
   printf("\r\033[K" CLR_CYAN CLR_BOLD "--- Available Commands ---" CLR_RESET "\n");
   printf("  " CLR_GREEN "/join <#room>" CLR_RESET "        Switch to or create a chat room\n");
   printf("  " CLR_GREEN "/rooms" CLR_RESET "               List all active rooms and user counts\n");
@@ -81,12 +98,18 @@ void print_help(void) {
   printf("  " CLR_GREEN "/help" CLR_RESET "                Show this command reference\n");
   printf("  " CLR_GREEN "/quit" CLR_RESET "                Disconnect and exit (or press Ctrl+C)\n");
   printf(CLR_CYAN CLR_BOLD "--------------------------" CLR_RESET "\n");
+  pthread_mutex_unlock(&ui_mutex);
 }
 
 void print_colored(const char *msg) {
+  pthread_mutex_lock(&ui_mutex);
+
+  // Clear current input line
   printf("\r\033[K");
 
-  if (strncmp(msg, "***", 3) == 0) {
+  if (strncmp(msg, "*** Error:", 10) == 0) {
+    printf(CLR_RED "%s" CLR_RESET, msg);
+  } else if (strncmp(msg, "***", 3) == 0) {
     printf(CLR_YELLOW "%s" CLR_RESET, msg);
   } else if (strstr(msg, "[PM from ") != NULL || strstr(msg, "[PM to ") != NULL) {
     printf(CLR_MAGENTA "%s" CLR_RESET, msg);
@@ -95,16 +118,28 @@ void print_colored(const char *msg) {
     const char *first_end = strchr(msg, ']');
     if (first_end && colon && colon > first_end) {
       int ts_len = (int)(first_end - msg + 1);
-      int user_len = (int)(colon - first_end);
-      printf(CLR_DIM "%.*s" CLR_RESET CLR_GREEN CLR_BOLD "%.*s" CLR_RESET "%s", ts_len, msg, user_len, first_end + 1, colon + 1);
+      int user_len = (int)(colon - first_end + 1); // Includes ':'
+      printf(CLR_CYAN "%.*s" CLR_RESET CLR_GREEN "%.*s" CLR_RESET "%s",
+             ts_len, msg, user_len, first_end + 1, colon + 2);
     } else {
       printf("%s", msg);
     }
   } else {
     printf("%s", msg);
   }
-  printf(CLR_CYAN "> " CLR_RESET);
+
+  size_t len = strlen(msg);
+  if (len > 0 && msg[len - 1] != '\n') {
+    printf("\n");
+  }
+
+  // Redraw prompt and any text currently in readline's buffer
+  if (in_readline) {
+    printf(CLR_CYAN "> " CLR_RESET "%s", rl_line_buffer ? rl_line_buffer : "");
+  }
+
   fflush(stdout);
+  pthread_mutex_unlock(&ui_mutex);
 }
 
 // 1. Background thread: ONLY receives messages from the server
@@ -116,9 +151,12 @@ void *receive_handler(void *arg) {
     ssize_t bytes = recv_frame(sock, buffer, sizeof(buffer));
     if (bytes <= 0) {
       if (keep_running) {
+        pthread_mutex_lock(&ui_mutex);
         printf("\r\033[K" CLR_YELLOW "Disconnected from server." CLR_RESET "\n");
-        fflush(stdout);
+        pthread_mutex_unlock(&ui_mutex);
       }
+      // Restore terminal state before exiting from background thread
+      rl_cleanup_after_signal();
       exit(0);
     }
     print_colored(buffer);
@@ -134,8 +172,11 @@ int main() {
   sa.sa_flags = 0;
   if (sigaction(SIGINT, &sa, NULL) < 0) {
     perror("sigaction");
-    exit(EXIT_FAILURE);
+    return 1;
   }
+  
+  // Prevent readline from installing its own SIGINT handler that overrides ours
+  rl_catch_signals = 0;
 
   char username[32];
   printf("Enter your username: ");
@@ -147,6 +188,7 @@ int main() {
     perror("socket");
     exit(EXIT_FAILURE);
   }
+  global_sock = sock;
 
   struct sockaddr_in server_addr = {
     .sin_family = AF_INET,
@@ -177,33 +219,57 @@ int main() {
     exit(EXIT_FAILURE);
   }
   pthread_detach(recv_thread);
+  
+  const char *prompt = RL_CYAN "> " RL_RESET;
 
   // 2. Main thread: ONLY reads keyboard input and sends it to the server
-  char input[BUFFER_SIZE - 128];
 
   while (keep_running) {
-    printf(CLR_CYAN "> " CLR_RESET);
-    fflush(stdout);
-    if (!fgets(input, sizeof(input), stdin)) {
-      if (!keep_running || errno == EINTR) break;
-      break;
-    }
+    pthread_mutex_lock(&ui_mutex);
+    in_readline = 1;
+    pthread_mutex_unlock(&ui_mutex);
 
-    if (strcmp(input, "/quit\n") == 0 || strcmp(input, "/quit\r\n") == 0) {
+    char *line = readline(prompt);
+    
+    pthread_mutex_lock(&ui_mutex);
+    in_readline = 0;
+    pthread_mutex_unlock(&ui_mutex);
+
+    if (!line || !keep_running) {
+      free(line);
       break;
     }
-    
-    if (strcmp(input, "/help\n") == 0 || strcmp(input, "/help\r\n") == 0) {
-      print_help();
+    // Skip empty lines 
+    if (line[0] == '\0') {
+      free(line);
       continue;
     }
 
-    if (send_frame(sock, input) < 0) {
+    // Save non-empty input to Up/Down arrow history
+    add_history(line);
+
+   if (strcmp(line, "/quit") == 0) {
+      free(line);
+      break;
+   }
+   if (strcmp(line, "/help") == 0) {
+      print_help();
+      free(line);
+      continue;
+   }
+   // Append newline to match server's expected message formatting
+   char outgoing[BUFFER_SIZE - 128];
+   snprintf(outgoing, sizeof(outgoing), "%s\n", line);
+   free(line);
+
+    if (send_frame(sock, outgoing) < 0) {
       perror("send");
       break;
     }
   }
   keep_running = 0;
+  rl_cleanup_after_signal();
+  shutdown(sock, SHUT_RDWR);
   close(sock);
   printf("\r\033[K" CLR_YELLOW "Left chat. Goodbye!" CLR_RESET "\n");
   return 0;
